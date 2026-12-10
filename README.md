@@ -26,21 +26,14 @@ Liquid Player is a synchronized lyrics and music player companion for iOS, power
 
 ---
 
-## API Keys & Configuration
+## Spicy Lyrics Integration
 
-### Spicy Lyrics API Key
+Liquid Player uses syllable-synchronized lyrics provided by the **[Spicy Lyrics Client SDK](https://developers.spicylyrics.org/docs/sdk)**.
 
-Liquid Player uses syllable-synchronized lyrics provided by the **Spicy Lyrics API**.
-
-You do not need to create a custom application from scratch or use up your application slots. Liquid Player is listed in the official Spicy Lyrics catalog:
-
-👉 **[Add Liquid Player on the Spicy Lyrics Catalog](https://developers.spicylyrics.org/catalog/liquid-player)**
-
-- **Per-User Keys**: Each person who adds Liquid Player from the catalog receives their own dedicated application and client key (`sl_pk_...`).
-- **No App Slot Usage**: It does not consume any of your personal developer application slots.
-- **Rate Limit**: 60 requests / 50 seconds per person.
-
-After adding Liquid Player on the catalog page, copy your client key and paste it in Liquid Player under **Settings > API Configuration > Spicy Lyrics API Key**.
+- **Built-In Access**: Liquid Player is an approved Spicy Lyrics Website app and ships with its own publishable client key—no manual API key setup or catalog sign-up is required.
+- **Web SDK Bridge**: Lyrics requests run through `@spicylyrics/client-sdk` via `https://spicylyrics.bobjoerules.com` inside an in-app `WKWebView`. If verification is ever prompted, a compact verification sheet appears automatically.
+- **Session Reset**: If verification ever needs to be refreshed, open **Settings > Spicy Lyrics > Reset Session**.
+- **Privacy Notice**: Liquid Player uses the Spicy Lyrics SDK, whose verification frame sends visitors' IP addresses and technical browser/connection details to Cloudflare Turnstile. See the **[Spicy Lyrics SDK Privacy Notice](https://developers.spicylyrics.org/privacy/sdk)**.
 
 ---
 

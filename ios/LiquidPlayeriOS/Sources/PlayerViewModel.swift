@@ -1231,11 +1231,6 @@ final class PlayerViewModel: ObservableObject {
                     self.lyricsSongwriters = cached.songwriters
                     self.authorMetadata = nowPlayingArtist
                     LibraryManager.shared.saveLyrics(for: cleanId, parsed: cached, track: track)
-
-                    // Immediately prefetch upcoming tracks while this track plays
-                    Task(priority: .background) {
-                        await self.prefetchUpcomingLyrics()
-                    }
                     return
                 }
             }
@@ -1243,11 +1238,6 @@ final class PlayerViewModel: ObservableObject {
             self.setLyricsLines([])
             Task {
                 await fetchLyricsForTrack(trackId: cleanId, trackTitle: track.name)
-            }
-
-            // Immediately prefetch upcoming tracks while this track plays
-            Task(priority: .background) {
-                await self.prefetchUpcomingLyrics()
             }
         }
     }
@@ -2258,13 +2248,16 @@ final class PlayerViewModel: ObservableObject {
             }
         }
 
-        // Prefetch lyrics for top 3 upcoming tracks in background
-        for rawId in trackIdsToPrefetch.prefix(3) {
+        // Prefetch lyrics for the next 1 upcoming track in background (skip if already saved)
+        for rawId in trackIdsToPrefetch.prefix(1) {
             let clean = SpicyLyricsService.cleanTrackId(rawId)
             guard !clean.isEmpty else { continue }
             if let cached = lyricsCache[clean] {
                 let isSpicy = (cached.attribution != nil) || (cached.source?.lowercased().contains("spicy") == true)
                 if isSpicy { continue }
+            }
+            if LibraryManager.shared.getValidSavedTTML(for: clean) != nil {
+                continue
             }
             do {
                 let parsed = try await SpicyLyricsService.shared.fetchLyrics(for: clean)

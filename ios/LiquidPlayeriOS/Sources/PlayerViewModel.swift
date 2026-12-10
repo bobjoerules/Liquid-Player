@@ -565,6 +565,7 @@ final class PlayerViewModel: ObservableObject {
 
     func saveSpicyLyricsApiKey(_ key: String) {
         APIConfig.spicyLyricsApiKey = key
+        SpicyLyricsWebSDKBridge.shared.resetClient()
         self.isSpicyLyricsConnected = APIConfig.isSpicyLyricsConnected
         self.objectWillChange.send()
         purgeNonSpicyCaches()
@@ -588,8 +589,9 @@ final class PlayerViewModel: ObservableObject {
     }
 
     func disconnectSpicyLyrics() {
-        APIConfig.spicyLyricsApiKey = ""
-        self.isSpicyLyricsConnected = false
+        UserDefaults.standard.removeObject(forKey: "LiquidPlayer.spicyLyricsApiKey")
+        SpicyLyricsWebSDKBridge.shared.resetClient()
+        self.isSpicyLyricsConnected = APIConfig.isSpicyLyricsConnected
         self.objectWillChange.send()
     }
 

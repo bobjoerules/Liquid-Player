@@ -46,6 +46,7 @@ struct ContentView: View {
     @Environment(\.colorScheme) private var colorScheme
     @StateObject private var viewModel = PlayerViewModel()
     @ObservedObject private var libraryManager = LibraryManager.shared
+    @ObservedObject private var spicySdkBridge = SpicyLyricsWebSDKBridge.shared
     @AppStorage("hasCompletedIntro") private var hasCompletedIntro = false
     @State private var isFullScreenNowPlaying = false
     @State private var isFullScreenControlsHidden = false
@@ -55,7 +56,6 @@ struct ContentView: View {
     @State private var librarySearchText = ""
     @State private var viewingTTMLSong: LibrarySong? = nil
     @State private var isShowingQueue = false
-    @State private var isShowingSpicyConnect = false
     @State private var isShowingTTMLImporter = false
     @State private var targetSongForTTMLImport: LibrarySong? = nil
     @State private var isAppLoading: Bool = true
@@ -64,6 +64,14 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
+            if !spicySdkBridge.isChallengeVisible {
+                SpicyLyricsSDKWebViewRepresentable()
+                    .frame(width: 1, height: 1)
+                    .opacity(0.001)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+
             mainContent
                 .sheet(isPresented: $isShowingQueue) {
                     QueueView(viewModel: viewModel)
@@ -80,10 +88,40 @@ struct ContentView: View {
                         }
                     )
                 }
-                .sheet(isPresented: $isShowingSpicyConnect) {
-                    SpicyLyricsConnectSheet(viewModel: viewModel)
-                        .presentationDetents([.fraction(0.85), .large])
-                        .presentationDragIndicator(.visible)
+                .sheet(isPresented: $spicySdkBridge.isChallengeVisible) {
+                    VStack(spacing: 10) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "flame.fill")
+                                .font(.system(size: 16, weight: .bold))
+                                .foregroundStyle(Color.orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Spicy Lyrics Verification")
+                                    .font(.headline)
+                                Text("Tap below to load synchronized lyrics.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button {
+                                spicySdkBridge.isChallengeVisible = false
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 22))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 20)
+                        .padding(.top, 18)
+
+                        SpicyLyricsSDKWebViewRepresentable()
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 115)
+
+                        Spacer(minLength: 0)
+                    }
+                    .presentationDetents([.height(200)])
+                    .presentationDragIndicator(.visible)
                 }
                 .fileImporter(
                     isPresented: $isShowingTTMLImporter,
@@ -394,30 +432,6 @@ struct ContentView: View {
                             }
                             .buttonStyle(.plain)
                         }
-
-                        Button {
-                            isShowingSpicyConnect = true
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "flame.fill")
-                                    .font(.system(size: isMac ? 17 : 15, weight: .bold))
-                                Text(viewModel.isSpicyLyricsConnected ? "Spicy Lyrics API Active" : "Connect Spicy Lyrics")
-                                    .font(.system(size: isMac ? 17 : 15, weight: .bold))
-                            }
-                            .padding(.horizontal, 20)
-                            .padding(.vertical, 12)
-                            .background(
-                                LinearGradient(
-                                    colors: [Color(red: 1.0, green: 0.45, blue: 0.1), Color(red: 0.95, green: 0.22, blue: 0.12)],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                ),
-                                in: Capsule()
-                            )
-                            .foregroundStyle(.white)
-                            .shadow(color: Color.orange.opacity(0.35), radius: 6, x: 0, y: 3)
-                        }
-                        .buttonStyle(.plain)
                     }
                     .padding(.top, 8)
                 }
@@ -898,19 +912,6 @@ struct ContentView: View {
                     }
                     .buttonStyle(LiquidScaleButtonStyle())
                     .help("Upload Local TTML Lyrics")
-
-                    Button {
-                        isShowingSpicyConnect = true
-                    } label: {
-                        Image(systemName: "flame.fill")
-                            .font(.system(size: isMac ? 16 : 14, weight: .semibold))
-                            .foregroundStyle(viewModel.isSpicyLyricsConnected ? Color.orange : .secondary)
-                            .frame(width: isMac ? 44 : 38, height: isMac ? 44 : 38)
-                            .modifier(MiniPlayerButtonBackgroundModifier())
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(LiquidScaleButtonStyle())
-                    .help("Spicy Lyrics API Connection")
 
                     if viewModel.selectedTrackID != nil {
                         Button {
@@ -2429,11 +2430,9 @@ struct SettingsView: View {
     @ObservedObject var viewModel: PlayerViewModel
     @Environment(\.colorScheme) private var colorScheme
 
-    @State private var spicyLyricsKey: String = APIConfig.spicyLyricsApiKey
     @State private var spotifyClientId: String = APIConfig.spotifyClientId
     @State private var spotifyClientSecret: String = APIConfig.spotifyClientSecret
     @State private var isSavedAlertPresented: Bool = false
-    @State private var isShowingSpicyConnectSheet: Bool = false
 
     var body: some View {
         Form {
@@ -2518,22 +2517,23 @@ struct SettingsView: View {
             }
 
             Section(
-                header: Text("Spicy Lyrics Connection"),
-                footer: Text("Connect your Spicy Lyrics Client Key for real-time syllable-level sync and contributor credits.")
+                header: Text("Spicy Lyrics"),
+                footer: Text("Powered by the Spicy Lyrics Web SDK. Reset the session if verification ever needs to be refreshed.")
             ) {
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("API Status")
+                        Text("SDK Status")
                             .font(.system(size: isMac ? 17 : 15, weight: .semibold))
-                        Text(viewModel.isSpicyLyricsConnected ? "Connected" : "Not Connected")
+                        Text(viewModel.isSpicyLyricsConnected ? "Active (Built-in)" : "Unavailable")
                             .font(.system(size: isMac ? 15 : 13))
                             .foregroundStyle(viewModel.isSpicyLyricsConnected ? Color(red: 1.0, green: 0.5, blue: 0.1) : .secondary)
                     }
 
                     Spacer()
 
-                    Button(viewModel.isSpicyLyricsConnected ? "Manage" : "Connect") {
-                        isShowingSpicyConnectSheet = true
+                    Button("Reset Session") {
+                        SpicyLyricsWebSDKBridge.shared.resetClient()
+                        viewModel.refetchLyricsFromSpicy()
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(Color(red: 1.0, green: 0.45, blue: 0.1))
@@ -2801,35 +2801,6 @@ struct SettingsView: View {
 
             Section("API Configuration") {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Spicy Lyrics API Key")
-                        .font(.system(size: isMac ? 15 : 13, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                    SecureField("Paste your Client Key (sl_pk_...)", text: $spicyLyricsKey)
-                        .font(.system(size: isMac ? 14 : 13, design: .monospaced))
-                        .autocorrectionDisabled(true)
-                        .textInputAutocapitalization(.never)
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Add Liquid Player in the Spicy Lyrics catalog to get your personal Client Key. None of it uses your application slots:")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        if let catalogUrl = URL(string: APIConfig.spicyLyricsCatalogUrl) {
-                            Link(destination: catalogUrl) {
-                                HStack(spacing: 4) {
-                                    Text("Open Catalog Page (developers.spicylyrics.org)")
-                                        .fontWeight(.semibold)
-                                    Image(systemName: "arrow.up.right.square")
-                                }
-                                .font(.system(size: 12))
-                            }
-                        }
-                    }
-                    .padding(.top, 2)
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
                     Text("Spotify Client ID")
                         .font(.system(size: isMac ? 15 : 13, weight: .semibold))
                         .foregroundStyle(.secondary)
@@ -2851,7 +2822,6 @@ struct SettingsView: View {
 
                 Button("Save Configuration") {
                     let oldClientId = APIConfig.spotifyClientId
-                    viewModel.saveSpicyLyricsApiKey(spicyLyricsKey)
                     applySpotifyConfig()
                     if oldClientId != APIConfig.spotifyClientId {
                         // Client ID changed! Reconnect with new Client ID
@@ -2863,9 +2833,8 @@ struct SettingsView: View {
                 .foregroundStyle(Color(red: 0.11, green: 0.85, blue: 0.45))
 
                 Button("Reset to Defaults") {
-                    viewModel.disconnectSpicyLyrics()
                     APIConfig.resetToDefaults()
-                    spicyLyricsKey = APIConfig.spicyLyricsApiKey
+                    SpicyLyricsWebSDKBridge.shared.resetClient()
                     spotifyClientId = APIConfig.spotifyClientId
                     spotifyClientSecret = APIConfig.spotifyClientSecret
                     viewModel.spotifyService.disconnect()
@@ -2879,7 +2848,7 @@ struct SettingsView: View {
                 HStack {
                     Text("Version")
                     Spacer()
-                    Text("\((Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.1.9") (Beta)")
+                    Text("\((Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.2.0") (Beta)")
                         .foregroundStyle(.secondary)
                 }
                 HStack {
@@ -2893,11 +2862,6 @@ struct SettingsView: View {
         }
         .scrollContentBackground(.hidden)
         .background(Color.clear)
-        .sheet(isPresented: $isShowingSpicyConnectSheet) {
-            SpicyLyricsConnectSheet(viewModel: viewModel)
-                .presentationDetents([.fraction(0.85), .large])
-                .presentationDragIndicator(.visible)
-        }
         .alert("Settings Saved", isPresented: $isSavedAlertPresented) {
             Button("OK", role: .cancel) { }
         } message: {
@@ -3696,7 +3660,6 @@ private struct LyricsPanelView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var isUserScrollingLyrics = false
     @State private var userScrollResumeTask: Task<Void, Never>? = nil
-    @State private var isShowingSpicyConnect = false
 
     private var lyricLines: [LyricLine] {
         viewModel.lines.filter { !$0.isSongwriter }
@@ -3774,9 +3737,7 @@ private struct LyricsPanelView: View {
                                 source: viewModel.lyricsSource,
                                 attribution: viewModel.lyricsAttribution,
                                 songwriters: viewModel.lyricsSongwriters,
-                                onManageConnection: {
-                                    isShowingSpicyConnect = true
-                                }
+                                onManageConnection: nil
                             )
                             .padding(.top, 36)
                             .padding(.bottom, 64)
@@ -3912,11 +3873,6 @@ private struct LyricsPanelView: View {
                 }
             }
         }
-        .sheet(isPresented: $isShowingSpicyConnect) {
-            SpicyLyricsConnectSheet(viewModel: viewModel)
-                .presentationDetents([.fraction(0.85), .large])
-                .presentationDragIndicator(.visible)
-        }
     }
 
     private func lyricsScrollAnchor(for lineID: UUID?) -> UnitPoint {
@@ -3980,296 +3936,4 @@ private struct LyricsPanelView: View {
         .id(line.id)
     }
 }
-
-// MARK: - Spicy Lyrics Connect Sheet
-struct SpicyLyricsConnectSheet: View {
-    @ObservedObject var viewModel: PlayerViewModel
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var keyInput: String = ""
-    @State private var isKeyVisible: Bool = false
-    @State private var showSuccessBadge: Bool = false
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 24) {
-                    heroHeader
-                    statusPill
-                    catalogGuideCard
-                    keyInputCard
-                    actionButtons
-                }
-                .padding(20)
-            }
-            .navigationTitle("Spicy Lyrics")
-            #if canImport(UIKit)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") {
-                        dismiss()
-                    }
-                }
-            }
-            .onAppear {
-                keyInput = APIConfig.spicyLyricsApiKey
-            }
-        }
-    }
-
-    private var heroHeader: some View {
-        VStack(spacing: 12) {
-            ZStack {
-                Circle()
-                    .fill(
-                        LinearGradient(
-                            colors: [Color.orange.opacity(0.25), Color(red: 0.95, green: 0.35, blue: 0.15).opacity(0.15)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                    .frame(width: 88, height: 88)
-                    .shadow(color: Color.orange.opacity(0.3), radius: 12, x: 0, y: 6)
-
-                Image(systemName: "flame.fill")
-                    .font(.system(size: 44))
-                    .foregroundStyle(
-                        LinearGradient(
-                            colors: [Color.orange, Color(red: 0.95, green: 0.35, blue: 0.15)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-            }
-            .padding(.top, 8)
-
-            Text("Spicy Lyrics API")
-                .font(.system(size: 26, weight: .bold, design: .rounded))
-                .foregroundStyle(.primary)
-
-            Text("Connect your personal Client Key for rich syllable synchronization and contributor attribution.")
-                .font(.system(size: 14, weight: .regular))
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 16)
-        }
-    }
-
-    private var statusPill: some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(viewModel.isSpicyLyricsConnected ? Color(red: 0.11, green: 0.85, blue: 0.45) : Color.orange)
-                .frame(width: 9, height: 9)
-
-            Text(viewModel.isSpicyLyricsConnected ? "Connected & Active" : "Not Connected")
-                .font(.system(size: 14, weight: .semibold, design: .rounded))
-                .foregroundStyle(viewModel.isSpicyLyricsConnected ? Color(red: 0.11, green: 0.85, blue: 0.45) : .orange)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 7)
-        .background(
-            Capsule()
-                .fill((viewModel.isSpicyLyricsConnected ? Color.green : Color.orange).opacity(0.12))
-        )
-    }
-
-    private var catalogGuideCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "key.fill")
-                    .foregroundStyle(Color.orange)
-                    .font(.system(size: 14, weight: .bold))
-                Text("How to get your free key:")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundStyle(.primary)
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
-                guideStep(number: "1", text: "Open the Spicy Lyrics catalog page for Liquid Player.")
-                guideStep(number: "2", text: "Click \"Add to Library\" (completely free, 0 slots used).")
-                guideStep(number: "3", text: "Copy your personal Client Key and paste it below.")
-            }
-
-            if let catalogUrl = URL(string: APIConfig.spicyLyricsCatalogUrl) {
-                Link(destination: catalogUrl) {
-                    HStack {
-                        Image(systemName: "arrow.up.right.square.fill")
-                        Text("Open Catalog Page (developers.spicylyrics.org)")
-                            .fontWeight(.semibold)
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption)
-                    }
-                    .font(.system(size: 13))
-                    .foregroundStyle(Color.orange)
-                    .padding(.vertical, 10)
-                    .padding(.horizontal, 14)
-                    .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-                .padding(.top, 4)
-            }
-        }
-        .padding(16)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(colorScheme == .light ? Color.black.opacity(0.04) : Color.white.opacity(0.06))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(colorScheme == .light ? Color.black.opacity(0.08) : Color.white.opacity(0.10), lineWidth: 1)
-                )
-        )
-    }
-
-    private var keyInputCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Client Key")
-                .font(.system(size: 13, weight: .bold))
-                .foregroundStyle(.secondary)
-
-            HStack(spacing: 8) {
-                if isKeyVisible {
-                    TextField("sl_pk_...", text: $keyInput)
-                        .font(.system(size: 14, design: .monospaced))
-                        .autocorrectionDisabled(true)
-                } else {
-                    SecureField("sl_pk_...", text: $keyInput)
-                        .font(.system(size: 14, design: .monospaced))
-                        .autocorrectionDisabled(true)
-                }
-
-                if !keyInput.isEmpty {
-                    Button {
-                        keyInput = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                Button {
-                    isKeyVisible.toggle()
-                } label: {
-                    Image(systemName: isKeyVisible ? "eye.slash.fill" : "eye.fill")
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    pasteFromClipboard()
-                } label: {
-                    Text("Paste")
-                        .font(.system(size: 12, weight: .semibold))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill(Color.orange.opacity(0.15)))
-                        .foregroundStyle(.orange)
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(colorScheme == .light ? Color.white : Color.black.opacity(0.3))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(Color.orange.opacity(0.35), lineWidth: 1)
-                    )
-            )
-        }
-        .padding(16)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(colorScheme == .light ? Color.black.opacity(0.04) : Color.white.opacity(0.06))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(colorScheme == .light ? Color.black.opacity(0.08) : Color.white.opacity(0.10), lineWidth: 1)
-                )
-        )
-    }
-
-    private var actionButtons: some View {
-        VStack(spacing: 12) {
-            Button {
-                let trimmed = keyInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                viewModel.saveSpicyLyricsApiKey(trimmed)
-                withAnimation(.spring()) {
-                    showSuccessBadge = true
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-                    dismiss()
-                }
-            } label: {
-                HStack(spacing: 8) {
-                    if showSuccessBadge {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 17, weight: .bold))
-                        Text("Saved & Connected!")
-                            .font(.system(size: 16, weight: .bold))
-                    } else {
-                        Image(systemName: "flame.fill")
-                            .font(.system(size: 17, weight: .bold))
-                        Text(viewModel.isSpicyLyricsConnected ? "Save & Update Key" : "Connect Spicy Lyrics")
-                            .font(.system(size: 16, weight: .bold))
-                    }
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 15)
-                .background(
-                    LinearGradient(
-                        colors: [Color(red: 1.0, green: 0.45, blue: 0.1), Color(red: 0.95, green: 0.22, blue: 0.12)],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    ),
-                    in: Capsule()
-                )
-                .foregroundStyle(.white)
-                .shadow(color: Color.orange.opacity(0.35), radius: 8, x: 0, y: 4)
-            }
-            .buttonStyle(.plain)
-
-            if viewModel.isSpicyLyricsConnected {
-                Button("Disconnect & Remove Key", role: .destructive) {
-                    viewModel.disconnectSpicyLyrics()
-                    keyInput = ""
-                }
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(.red)
-                .padding(.top, 4)
-            }
-        }
-        .padding(.horizontal, 8)
-    }
-
-    private func guideStep(number: String, text: String) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Text(number)
-                .font(.system(size: 11, weight: .bold, design: .rounded))
-                .foregroundStyle(.white)
-                .frame(width: 18, height: 18)
-                .background(Circle().fill(Color.orange))
-
-            Text(text)
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    private func pasteFromClipboard() {
-        #if canImport(UIKit)
-        if let string = UIPasteboard.general.string {
-            keyInput = string.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        #elseif canImport(AppKit)
-        if let string = NSPasteboard.general.string(forType: .string) {
-            keyInput = string.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        #endif
-    }
-}
-
-
 

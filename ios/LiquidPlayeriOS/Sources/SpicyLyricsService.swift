@@ -1,4 +1,6 @@
 import Foundation
+import SwiftUI
+import WebKit
 
 // MARK: - Decoding Helpers
 
@@ -605,7 +607,7 @@ actor SpicyLyricsService {
             throw NSError(
                 domain: "LiquidPlayer.SpicyLyrics",
                 code: 401,
-                userInfo: [NSLocalizedDescriptionKey: "Spicy Lyrics API key not configured. Add Liquid Player from \(APIConfig.spicyLyricsCatalogUrl) to get your personal client key."]
+                userInfo: [NSLocalizedDescriptionKey: "Spicy Lyrics publishable key not configured."]
             )
         }
 
@@ -619,58 +621,11 @@ actor SpicyLyricsService {
         }
 
         let task = Task<ParsedLyrics, Error> {
-            let urlString = "https://api.spicylyrics.org/v1/lyrics/\(cleanId)"
-            guard let requestUrl = URL(string: urlString) else {
-                throw NSError(domain: "LiquidPlayer.SpicyLyrics", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid request URL for \(cleanId)."])
-            }
-
-            var request = URLRequest(url: requestUrl)
-            request.httpMethod = "GET"
-            request.cachePolicy = .reloadIgnoringLocalCacheData
-            request.setValue("Bearer \(cleanApiKey)", forHTTPHeaderField: "Authorization")
-            request.setValue(cleanApiKey, forHTTPHeaderField: "Client-Key")
-            request.setValue(cleanApiKey, forHTTPHeaderField: "X-Client-Key")
-            request.setValue(cleanApiKey, forHTTPHeaderField: "X-API-Key")
-            request.setValue("LiquidPlayer/1.1.9 (iOS; SpicyLyrics-Client)", forHTTPHeaderField: "User-Agent")
-            request.setValue("application/json, text/xml, application/xml;q=0.9, */*;q=0.8", forHTTPHeaderField: "Accept")
-
             var lastError: Error?
-            // Attempt request with retries for transient network glitches or rate limits
+            // Attempt request via Web SDK bridge with retries for transient / retryable errors
             for attempt in 1...3 {
                 do {
-                    let (data, response) = try await session.data(for: request)
-                    guard let httpResponse = response as? HTTPURLResponse else {
-                        throw NSError(domain: "LiquidPlayer.SpicyLyrics", code: -1, userInfo: [NSLocalizedDescriptionKey: "Network error"])
-                    }
-
-                    if httpResponse.statusCode == 404 {
-                        throw NSError(domain: "LiquidPlayer.SpicyLyrics", code: 404, userInfo: [NSLocalizedDescriptionKey: "Lyrics not found for \(cleanId)."])
-                    }
-
-                    if httpResponse.statusCode == 429 {
-                        var waitSeconds: Double = 1.0
-                        if let retryHeader = httpResponse.value(forHTTPHeaderField: "Retry-After"), let sec = Double(retryHeader) {
-                            waitSeconds = min(max(sec, 0.5), 5.0)
-                        } else {
-                            waitSeconds = Double(attempt) * 0.8
-                        }
-                        if attempt < 3 {
-                            try? await Task.sleep(nanoseconds: UInt64(waitSeconds * 1_000_000_000))
-                            continue
-                        }
-                        throw NSError(domain: "LiquidPlayer.SpicyLyrics", code: 429, userInfo: [NSLocalizedDescriptionKey: "Spicy Lyrics rate limit exceeded. Please wait a moment."])
-                    }
-
-                    guard httpResponse.statusCode == 200 else {
-                        if httpResponse.statusCode >= 500 && httpResponse.statusCode <= 504 {
-                            if attempt < 3 {
-                                try? await Task.sleep(nanoseconds: UInt64(Double(attempt) * 500_000_000))
-                                continue
-                            }
-                            throw NSError(domain: "LiquidPlayer.SpicyLyrics", code: httpResponse.statusCode, userInfo: [NSLocalizedDescriptionKey: "Upstream lyrics service temporarily unavailable (\(httpResponse.statusCode))."])
-                        }
-                        throw NSError(domain: "LiquidPlayer.SpicyLyrics", code: httpResponse.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(httpResponse.statusCode)"])
-                    }
+                    let data = try await SpicyLyricsWebSDKBridge.shared.getLyricsJSON(trackId: cleanId, apiKey: cleanApiKey)
 
                     // 1. Direct TTML / XML response check
                     let textStr = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
@@ -781,12 +736,14 @@ actor SpicyLyricsService {
                     }
                 } catch {
                     lastError = error
-                    // Don't retry client errors (e.g. 404 or 401)
-                    if let nsErr = error as NSError?, nsErr.code == 404 || nsErr.code == 401 {
-                        break
+                    if let nsErr = error as NSError? {
+                        let isRetryable = (nsErr.userInfo["retryable"] as? Bool) ?? false
+                        if nsErr.code == 404 || nsErr.code == 401 || nsErr.code == 403 || !isRetryable {
+                            break
+                        }
                     }
                     if attempt < 3 {
-                        try? await Task.sleep(nanoseconds: UInt64(attempt) * 200_000_000)
+                        try? await Task.sleep(nanoseconds: UInt64(attempt) * 500_000_000)
                     }
                 }
             }
@@ -1438,4 +1395,301 @@ actor SpicyLyricsService {
             isStatic: isStatic
         )
     }
+}
+
+// MARK: - Web Client SDK Bridge (WKWebView)
+
+private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    private weak var delegate: WKScriptMessageHandler?
+
+    init(_ delegate: WKScriptMessageHandler) {
+        self.delegate = delegate
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        delegate?.userContentController(userContentController, didReceive: message)
+    }
+}
+
+/// Manages a persistent WKWebView running `@spicylyrics/client-sdk` on an approved Website origin.
+@MainActor
+final class SpicyLyricsWebSDKBridge: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigationDelegate {
+    static let shared = SpicyLyricsWebSDKBridge()
+
+    @Published var isChallengeVisible: Bool = false
+
+    private(set) lazy var webView: WKWebView = {
+        let contentController = WKUserContentController()
+        contentController.add(WeakScriptMessageHandler(self), name: "spicyBridge")
+
+        let config = WKWebViewConfiguration()
+        config.userContentController = contentController
+        config.websiteDataStore = .default()
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+        config.preferences.javaScriptCanOpenWindowsAutomatically = true
+
+        let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 320, height: 220), configuration: config)
+        wv.navigationDelegate = self
+        wv.isOpaque = false
+        wv.backgroundColor = .clear
+        wv.scrollView.backgroundColor = .clear
+        wv.scrollView.isScrollEnabled = false
+        return wv
+    }()
+
+    private var isReady: Bool = false
+    private var isLoadingPage: Bool = false
+    private var loadedOriginUrl: String?
+    private var readyContinuations: [CheckedContinuation<Void, Error>] = []
+    private var pendingResults: [String: CheckedContinuation<Data, Error>] = [:]
+
+    private override init() {
+        super.init()
+    }
+
+    func resetClient() {
+        isChallengeVisible = false
+        if isReady {
+            webView.evaluateJavaScript("window.__spicyBridge && window.__spicyBridge.reset();", completionHandler: nil)
+        }
+    }
+
+    func getLyricsJSON(trackId: String, apiKey: String) async throws -> Data {
+        try await ensureReady()
+
+        let requestId = UUID().uuidString
+        let cleanTrackId = trackId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let argsData = try JSONSerialization.data(withJSONObject: [requestId, cleanTrackId, cleanKey])
+        guard let argsJson = String(data: argsData, encoding: .utf8) else {
+            throw NSError(domain: "LiquidPlayer.SpicyLyrics", code: -1, userInfo: [NSLocalizedDescriptionKey: "Failed to encode SDK request."])
+        }
+
+        return try await withCheckedThrowingContinuation { continuation in
+            pendingResults[requestId] = continuation
+
+            let js = """
+            (function() {
+                if (!window.__spicyBridge || typeof window.__spicyBridge.getLyrics !== "function") {
+                    return "bridge_missing";
+                }
+                var args = \(argsJson);
+                window.__spicyBridge.getLyrics(args[0], args[1], args[2]);
+                return "ok";
+            })();
+            """
+
+            webView.evaluateJavaScript(js) { [weak self] result, error in
+                guard let self else { return }
+                if let error {
+                    if let cont = self.pendingResults.removeValue(forKey: requestId) {
+                        cont.resume(throwing: error)
+                    }
+                    return
+                }
+                if let status = result as? String, status == "bridge_missing" {
+                    if let cont = self.pendingResults.removeValue(forKey: requestId) {
+                        cont.resume(throwing: NSError(
+                            domain: "LiquidPlayer.SpicyLyrics",
+                            code: -3,
+                            userInfo: [NSLocalizedDescriptionKey: "Spicy Lyrics SDK bridge is not initialized on \(APIConfig.spicyLyricsSdkBridgeUrl)."]
+                        ))
+                    }
+                }
+            }
+
+            // Safety timeout (SDK default is 60s for Turnstile interaction)
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 65_000_000_000)
+                guard let self else { return }
+                if let cont = self.pendingResults.removeValue(forKey: requestId) {
+                    self.isChallengeVisible = false
+                    cont.resume(throwing: NSError(
+                        domain: "LiquidPlayer.SpicyLyrics",
+                        code: 408,
+                        userInfo: [
+                            NSLocalizedDescriptionKey: "Spicy Lyrics SDK request timed out.",
+                            "retryable": true
+                        ]
+                    ))
+                }
+            }
+        }
+    }
+
+    private func ensureReady() async throws {
+        let targetUrlString = APIConfig.spicyLyricsSdkBridgeUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let targetUrl = URL(string: targetUrlString), !targetUrlString.isEmpty else {
+            throw NSError(
+                domain: "LiquidPlayer.SpicyLyrics",
+                code: 400,
+                userInfo: [NSLocalizedDescriptionKey: "Invalid Spicy Lyrics SDK bridge URL."]
+            )
+        }
+
+        if isReady && loadedOriginUrl == targetUrlString {
+            return
+        }
+
+        if loadedOriginUrl != targetUrlString {
+            isReady = false
+            isLoadingPage = false
+            loadedOriginUrl = targetUrlString
+        }
+
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            readyContinuations.append(continuation)
+
+            if !isLoadingPage {
+                isLoadingPage = true
+                var request = URLRequest(url: targetUrl)
+                request.cachePolicy = .reloadIgnoringLocalCacheData
+                webView.load(request)
+
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 15_000_000_000)
+                    guard let self, !self.isReady else { return }
+                    self.isLoadingPage = false
+                    let error = NSError(
+                        domain: "LiquidPlayer.SpicyLyrics",
+                        code: -1001,
+                        userInfo: [
+                            NSLocalizedDescriptionKey: "Timed out loading Spicy Lyrics SDK page (\(targetUrlString)).",
+                            "retryable": true
+                        ]
+                    )
+                    self.failReadyWaiters(with: error)
+                }
+            }
+        }
+    }
+
+    private func succeedReadyWaiters() {
+        let waiters = readyContinuations
+        readyContinuations.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+
+    private func failReadyWaiters(with error: Error) {
+        let waiters = readyContinuations
+        readyContinuations.removeAll()
+        for waiter in waiters {
+            waiter.resume(throwing: error)
+        }
+    }
+
+    // MARK: - WKNavigationDelegate
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        isReady = false
+        isLoadingPage = false
+        failReadyWaiters(with: error)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        isReady = false
+        isLoadingPage = false
+        failReadyWaiters(with: error)
+    }
+
+    // MARK: - WKScriptMessageHandler
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "spicyBridge",
+              let body = message.body as? [String: Any],
+              let type = body["type"] as? String else {
+            return
+        }
+
+        switch type {
+        case "ready":
+            isReady = true
+            isLoadingPage = false
+            succeedReadyWaiters()
+
+        case "challenge":
+            let visible = (body["visible"] as? Bool) ?? false
+            isChallengeVisible = visible
+
+        case "result":
+            guard let requestId = body["id"] as? String,
+                  let continuation = pendingResults.removeValue(forKey: requestId) else {
+                return
+            }
+
+            let ok = (body["ok"] as? Bool) ?? false
+            if ok {
+                isChallengeVisible = false
+                if let dataObj = body["data"] {
+                    if let str = dataObj as? String {
+                        continuation.resume(returning: Data(str.utf8))
+                    } else if let jsonData = try? JSONSerialization.data(withJSONObject: dataObj) {
+                        continuation.resume(returning: jsonData)
+                    } else {
+                        continuation.resume(throwing: NSError(
+                            domain: "LiquidPlayer.SpicyLyrics",
+                            code: -2,
+                            userInfo: [NSLocalizedDescriptionKey: "Failed to serialize Spicy Lyrics SDK response."]
+                        ))
+                    }
+                } else {
+                    continuation.resume(throwing: NSError(
+                        domain: "LiquidPlayer.SpicyLyrics",
+                        code: 404,
+                        userInfo: [NSLocalizedDescriptionKey: "Empty lyrics response from Spicy Lyrics SDK."]
+                    ))
+                }
+            } else {
+                let errDict = body["error"] as? [String: Any]
+                let codeStr = (errDict?["code"] as? String) ?? "sdk_error"
+                let status = (errDict?["status"] as? Int) ?? 0
+                let messageStr = (errDict?["message"] as? String) ?? "Spicy Lyrics SDK error (\(codeStr))."
+                let retryable = (errDict?["retryable"] as? Bool) ?? false
+
+                if codeStr == "verification_failed" || codeStr == "frame_blocked" {
+                    isChallengeVisible = false
+                }
+
+                let mappedCode: Int
+                if status > 0 {
+                    mappedCode = status
+                } else if codeStr == "lyrics_not_found" || codeStr == "track_not_found" {
+                    mappedCode = 404
+                } else if codeStr == "rate_limited" || codeStr == "upstream_rate_limited" {
+                    mappedCode = 429
+                } else if codeStr == "key_refused" || codeStr == "not_approved" || codeStr == "origin_not_allowed" || codeStr == "wrong_app_type" {
+                    mappedCode = 403
+                } else if codeStr == "missing_key" {
+                    mappedCode = 401
+                } else {
+                    mappedCode = -1
+                }
+
+                continuation.resume(throwing: NSError(
+                    domain: "LiquidPlayer.SpicyLyrics",
+                    code: mappedCode,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: messageStr,
+                        "sdkCode": codeStr,
+                        "retryable": retryable
+                    ]
+                ))
+            }
+
+        default:
+            break
+        }
+    }
+}
+
+/// Hosts the shared `SpicyLyricsWebSDKBridge.webView` inside SwiftUI.
+struct SpicyLyricsSDKWebViewRepresentable: UIViewRepresentable {
+    func makeUIView(context: Context) -> WKWebView {
+        SpicyLyricsWebSDKBridge.shared.webView
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
 }

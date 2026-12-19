@@ -623,7 +623,7 @@ actor SpicyLyricsService {
         let task = Task<ParsedLyrics, Error> {
             var lastError: Error?
             // Attempt request via Web SDK bridge with retries for transient / retryable errors
-            for attempt in 1...3 {
+            for attempt in 1...3 { 
                 do {
                     let data = try await SpicyLyricsWebSDKBridge.shared.getLyricsJSON(trackId: cleanId, apiKey: cleanApiKey)
 
@@ -1417,6 +1417,7 @@ final class SpicyLyricsWebSDKBridge: NSObject, ObservableObject, WKScriptMessage
     static let shared = SpicyLyricsWebSDKBridge()
 
     @Published var isChallengeVisible: Bool = false
+    @Published var verificationCompletedCount: Int = 0
 
     private(set) lazy var webView: WKWebView = {
         let contentController = WKUserContentController()
@@ -1442,12 +1443,27 @@ final class SpicyLyricsWebSDKBridge: NSObject, ObservableObject, WKScriptMessage
     private var loadedOriginUrl: String?
     private var readyContinuations: [CheckedContinuation<Void, Error>] = []
     private var pendingResults: [String: CheckedContinuation<Data, Error>] = [:]
+    private var pendingChallengeShowTask: Task<Void, Never>?
+    private var hadActiveChallenge: Bool = false
+    private var manualDismissCooldownUntil: Date?
 
     private override init() {
         super.init()
     }
 
+    func dismissChallengeByUser() {
+        pendingChallengeShowTask?.cancel()
+        pendingChallengeShowTask = nil
+        hadActiveChallenge = false
+        isChallengeVisible = false
+        manualDismissCooldownUntil = Date().addingTimeInterval(120)
+    }
+
     func resetClient() {
+        pendingChallengeShowTask?.cancel()
+        pendingChallengeShowTask = nil
+        hadActiveChallenge = false
+        manualDismissCooldownUntil = nil
         isChallengeVisible = false
         if isReady {
             webView.evaluateJavaScript("window.__spicyBridge && window.__spicyBridge.reset();", completionHandler: nil)
@@ -1544,7 +1560,7 @@ final class SpicyLyricsWebSDKBridge: NSObject, ObservableObject, WKScriptMessage
             if !isLoadingPage {
                 isLoadingPage = true
                 var request = URLRequest(url: targetUrl)
-                request.cachePolicy = .reloadIgnoringLocalCacheData
+                request.cachePolicy = .useProtocolCachePolicy
                 webView.load(request)
 
                 Task { @MainActor [weak self] in
@@ -1612,7 +1628,31 @@ final class SpicyLyricsWebSDKBridge: NSObject, ObservableObject, WKScriptMessage
 
         case "challenge":
             let visible = (body["visible"] as? Bool) ?? false
-            isChallengeVisible = visible
+            if visible {
+                hadActiveChallenge = true
+                if isChallengeVisible { return }
+                if let cooldown = manualDismissCooldownUntil, Date() < cooldown {
+                    return
+                }
+                pendingChallengeShowTask?.cancel()
+                pendingChallengeShowTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    guard let self, !Task.isCancelled else { return }
+                    if self.hadActiveChallenge {
+                        self.isChallengeVisible = true
+                    }
+                }
+            } else {
+                pendingChallengeShowTask?.cancel()
+                pendingChallengeShowTask = nil
+                let wasChallenged = isChallengeVisible || hadActiveChallenge
+                hadActiveChallenge = false
+                manualDismissCooldownUntil = nil
+                isChallengeVisible = false
+                if wasChallenged {
+                    verificationCompletedCount += 1
+                }
+            }
 
         case "result":
             guard let requestId = body["id"] as? String,
@@ -1622,7 +1662,15 @@ final class SpicyLyricsWebSDKBridge: NSObject, ObservableObject, WKScriptMessage
 
             let ok = (body["ok"] as? Bool) ?? false
             if ok {
+                pendingChallengeShowTask?.cancel()
+                pendingChallengeShowTask = nil
+                let wasChallenged = isChallengeVisible || hadActiveChallenge
+                hadActiveChallenge = false
+                manualDismissCooldownUntil = nil
                 isChallengeVisible = false
+                if wasChallenged {
+                    verificationCompletedCount += 1
+                }
                 if let dataObj = body["data"] {
                     if let str = dataObj as? String {
                         continuation.resume(returning: Data(str.utf8))

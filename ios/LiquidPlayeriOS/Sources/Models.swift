@@ -1045,7 +1045,7 @@ struct LibrarySong: Identifiable, Codable, Equatable {
             return false
         }
         if hasTTML {
-            return isTTMLExpired
+            return false
         }
         // If it has no TTML and has never been checked for lyrics
         return lastCheckedForLyricsAt == nil

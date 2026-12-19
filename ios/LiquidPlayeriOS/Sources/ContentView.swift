@@ -66,7 +66,7 @@ struct ContentView: View {
         ZStack {
             if !spicySdkBridge.isChallengeVisible {
                 SpicyLyricsSDKWebViewRepresentable()
-                    .frame(width: 1, height: 1)
+                    .frame(width: 320, height: 120)
                     .opacity(0.001)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
@@ -103,7 +103,7 @@ struct ContentView: View {
                             }
                             Spacer()
                             Button {
-                                spicySdkBridge.isChallengeVisible = false
+                                spicySdkBridge.dismissChallengeByUser()
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .font(.system(size: 22))

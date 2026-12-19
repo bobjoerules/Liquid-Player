@@ -1059,6 +1059,14 @@ final class PlayerViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
+        SpicyLyricsWebSDKBridge.shared.$verificationCompletedCount
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.refreshCurrentTrackFromSpicyIfNeeded()
+            }
+            .store(in: &cancellables)
+
         spotifyService.$progressMs
             .receive(on: DispatchQueue.main)
             .sink { [weak self] progress in
@@ -1665,6 +1673,37 @@ final class PlayerViewModel: ObservableObject {
             self.isLoadingLyrics = false
             await self.fetchLyricsForTrack(trackId: trackId, trackTitle: self.nowPlayingTitle)
             self.objectWillChange.send()
+        }
+    }
+
+    /// Re-fetches the currently playing track from Spicy Lyrics after verification completes,
+    /// upgrading even if fallback lyrics (e.g. Apple Music / LRCLIB) were already loaded.
+    func refreshCurrentTrackFromSpicyIfNeeded() {
+        Task { @MainActor in
+            let rawId = self.currentTrackId
+                ?? self.spotifyService.currentTrack?.id
+                ?? self.spotifyService.currentTrack?.uri
+                ?? self.currentLyricsTrackId
+            guard let rawId else { return }
+            let cleanId = SpicyLyricsService.cleanTrackId(rawId)
+            guard !cleanId.isEmpty else { return }
+
+            let isCurrentlySpicy = (self.lyricsSource?.lowercased().contains("spicy") == true)
+                || (self.lyricsAttribution != nil)
+            if isCurrentlySpicy && !self.lines.isEmpty {
+                return
+            }
+
+            if let cached = self.lyricsCache[cleanId] {
+                let cachedIsSpicy = (cached.attribution != nil) || (cached.source?.lowercased().contains("spicy") == true)
+                if !cachedIsSpicy {
+                    self.lyricsCache.removeValue(forKey: cleanId)
+                }
+            }
+
+            let title = self.nowPlayingTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedTitle = !title.isEmpty ? title : (self.spotifyService.currentTrack?.name ?? "")
+            await self.fetchLyricsForTrack(trackId: cleanId, trackTitle: resolvedTitle)
         }
     }
 
@@ -2289,6 +2328,7 @@ final class LibraryManager: ObservableObject {
     private init() {
         loadSongs()
         ensureTTMLDirectoryExists()
+        purgeExpiredTTMLs()
     }
 
     // All songs played in the last 30 days, sorted by most recently played first
@@ -2421,9 +2461,17 @@ final class LibraryManager: ObservableObject {
         let cleanId = trackId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanId.isEmpty else { return nil }
 
-        if let song = songs.first(where: { $0.id == cleanId }) {
-            // If indexed, check expiration
-            guard song.hasTTML, !song.isTTMLExpired else {
+        if let index = songs.firstIndex(where: { $0.id == cleanId }) {
+            let song = songs[index]
+            if song.isTTMLExpired {
+                deleteTTMLFromDisk(for: cleanId)
+                songs[index].ttmlContent = nil
+                songs[index].ttmlSavedAt = nil
+                songs[index].lyricsSource = nil
+                saveSongs()
+                return nil
+            }
+            guard song.hasTTML else {
                 return nil
             }
 
@@ -2439,6 +2487,9 @@ final class LibraryManager: ObservableObject {
             if let date = modDate {
                 if Date().timeIntervalSince(date) < 30 * 24 * 3600 {
                     return content
+                } else {
+                    deleteTTMLFromDisk(for: cleanId)
+                    return nil
                 }
             } else {
                 return content
@@ -2607,6 +2658,38 @@ final class LibraryManager: ObservableObject {
     private func deleteTTMLFromDisk(for trackId: String) {
         let fileUrl = ttmlFileURL(for: trackId)
         try? FileManager.default.removeItem(at: fileUrl)
+    }
+
+    /// Deletes any saved TTMLs (index metadata and .ttml files on disk) that are 30+ days old.
+    func purgeExpiredTTMLs() {
+        var didModify = false
+        for index in songs.indices {
+            if songs[index].isTTMLExpired {
+                deleteTTMLFromDisk(for: songs[index].id)
+                songs[index].ttmlContent = nil
+                songs[index].ttmlSavedAt = nil
+                songs[index].lyricsSource = nil
+                didModify = true
+            }
+        }
+        if didModify {
+            saveSongs()
+        }
+
+        let dir = ttmlDirectoryURL
+        if let files = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            let now = Date()
+            for fileUrl in files where fileUrl.pathExtension.lowercased() == "ttml" {
+                let attrs = try? fileUrl.resourceValues(forKeys: [.contentModificationDateKey])
+                if let modDate = attrs?.contentModificationDate, now.timeIntervalSince(modDate) >= 30 * 24 * 3600 {
+                    try? FileManager.default.removeItem(at: fileUrl)
+                }
+            }
+        }
     }
 }
 
